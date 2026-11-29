@@ -12,9 +12,18 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 
 
-FULL_FILE = "./data/dataset_full.csv"
-RANDOM_SEED = 42
-DEFAULT_LABEL = "phishing"
+import yaml
+
+CONFIG_PATH = Path(__file__).resolve().parent / "config.yaml"
+
+def load_config(path: str | Path = CONFIG_PATH) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+CFG = load_config()
+FULL_FILE = CFG["paths"]["dataset"]
+RANDOM_SEED = int(CFG["reproducibility"]["master_seed"])
+DEFAULT_LABEL = CFG["data"]["label_col"]
 
 # String labels -> binary (1 = phishing, 0 = legitimate).
 _LABEL_MAP = {
@@ -93,7 +102,9 @@ def split_xy(df: pd.DataFrame, label_col: str = DEFAULT_LABEL):
 
 def train_val_test(
         df: pd.DataFrame, label_col: str = DEFAULT_LABEL,
-        val_size: float = 0.2, test_size: float = 0.2, seed: int = 42):
+        val_size: float = CFG["data"]["val_size"], 
+        test_size: float = CFG["data"]["test_size"], 
+        seed: int = RANDOM_SEED):
     """Stratified train/val/test split. Sizes are fractions of the WHOLE dataset."""
 
     if not (0 < val_size < 1 and 0 < test_size < 1):
@@ -109,11 +120,15 @@ def train_val_test(
     return X_train, X_val, X_test, y_train, y_val, y_test
 
 # Seeds Randomizer for both Part A and Part B
-def make_seeds(n: int = 3, master: int = RANDOM_SEED) -> list[int]:
-    """n distinct, reproducible seeds. The first is the master seed (42), so results stay comparable."""
-    extra = np.random.default_rng(master).choice(2**31 - 1, size=n - 1, replace=False).tolist()
-    print(master, extra[0], extra[1])
-    return [master] + extra
+def make_seeds(n: int | None = None, master: int = RANDOM_SEED) -> list[int]:
+    """Return reproducible seeds from config.yaml (derives extra deterministically if n exceeds the list)."""
+    configured = [int(s) for s in CFG["reproducibility"].get("cv_seeds", [master])]
+    if n is None:
+        return configured
+    if n <= len(configured):
+        return configured[:n]
+    extra = np.random.default_rng(master).choice(2**31 - 1, size=n - len(configured), replace=False).tolist()
+    return configured + [int(s) for s in extra]
 
 if __name__ == "__main__":
     #df = load_dataset(FULL_FILE)

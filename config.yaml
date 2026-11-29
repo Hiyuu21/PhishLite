@@ -1,0 +1,63 @@
+# config.yaml — Central configuration for PhishLite (Part A & Part B)
+
+paths:
+  dataset: "./data/dataset_full.csv"
+  features_final: "./reports/features_final.txt"
+  eda_dir: "./reports/eda"
+  baseline_dir: "./reports/baseline"
+  tuning_dir: "./reports/tuning_v2"
+  final_dir: "./reports/final"
+  artifacts_dir: "./artifacts"
+
+data:
+  label_col: "phishing"
+  val_size: 0.2
+  test_size: 0.2
+
+reproducibility:
+  master_seed: 42                 # Locked for train/val/test split (never change mid-project)
+  cv_seeds: [42, 101, 2026]       # Multi-seed CV stability; index 0 always matches master_seed
+
+cv:
+  baseline_folds: 5
+  search_folds: 3
+  confirm_folds: 5
+
+baseline:
+  train_probe_rows: 8000
+
+tuning:
+  n_startup_trials: 10
+  stagnation_patience: 15
+  early_stop_tol: 1.0e-4
+
+  # null = 100% of X_train
+  rows_search:
+    Logistic Regression: null
+    LDA: null
+    k-NN: 30000
+    SVM: 12000
+    Random Forest: 30000
+    LightGBM: 30000
+    MLP: 20000
+    TabNet: 20000
+
+  trial_budget:
+    Logistic Regression: 30
+    LDA: 30
+    k-NN: 30
+    SVM: 20
+    Random Forest: 30
+    LightGBM: 30
+    MLP: 20
+    TabNet: 15
+
+  timeout_sec:
+    Logistic Regression: 900
+    LDA: 300
+    k-NN: 900
+    SVM: 3600
+    Random Forest: 1500
+    LightGBM: 1500
+    MLP: 1800
+    TabNet: 1800

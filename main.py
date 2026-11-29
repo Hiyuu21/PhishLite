@@ -1,149 +1,192 @@
 """
-main.py - unified CLI entry point for the PhishLite pipeline (Part A + Part B).
+main.py - Interactive CLI pipeline runner for PhishLite.
 
-Examples:
-    python main.py part_a                       # eda -> baseline
-    python main.py sentinel                     # run step 1 of Part B, then check SENTINEL_CHOICE
-    python main.py part_b                       # sentinel -> scaling -> collinearity -> reduction -> tuning -> ensemble -> eval
-    python main.py tuning --models svm mlp      # tune only selected models
-    python main.py ensemble                     # run step 10 only
-    python main.py eval                         # run steps 11-13 only
-    python main.py all --data path/to/data.csv  # full pipeline
+Runs each stage as an isolated subprocess so Part A and Part B remain strictly
+decoupled and GPU/CPU memory is cleanly released between stages.
+
+Usage:
+    python main.py
 """
 from __future__ import annotations
 
-import argparse
+import subprocess
 import sys
 import time
-import traceback
-from datetime import datetime
 from pathlib import Path
 
-import load
-from a_baseline import run_baseline
-from a_eda import run_eda
-from b_ensemble import run_ensemble
-from b_evaluation import run_eval
-from b_experiments import (
-    run_collinearity,
-    run_reduction,
-    run_scaling,
-    run_sentinel,
-)
-import b_tuning
+from load import CFG
 
-PART_A_STAGES = ["eda", "baseline"]
-PART_B_STAGES = ["sentinel", "scaling", "collinearity", "reduction", "tuning", "ensemble", "eval"]
-LOG_FILE = Path("reports/run.log")
+ROOT = Path(__file__).resolve().parent
+
+SCRIPTS = {
+    "eda": ROOT / "eda.py",
+    "baseline": ROOT / "a_baseline.py",
+    "experiments": ROOT / "b_experiments.py",
+    "tuning": ROOT / "b_tuning.py",
+    "ensemble": ROOT / "b_ensemble.py",
+    "evaluation": ROOT / "b_evaluation.py",
+    "app": ROOT / "app.py",
+}
 
 
-class _Tee:
-    """Write output to both the terminal and reports/run.log (skipping spinner carriage returns)."""
+def run_stage(
+    label: str,
+    script: Path,
+    extra_args: list[str] | None = None,
+    use_streamlit: bool = False,
+) -> bool:
+    """Execute one pipeline stage, streaming output live and recording elapsed time."""
+    if not script.exists():
+        print(f"\n[error] {label}: script not found -> {script}")
+        return False
 
-    def __init__(self, stream, log_handle):
-        self._stream = stream
-        self._log = log_handle
-
-    def write(self, text: str) -> int:
-        self._stream.write(text)
-        if not text.startswith("\r"):
-            self._log.write(text)
-        return len(text)
-
-    def flush(self) -> None:
-        self._stream.flush()
-        self._log.flush()
-
-    def isatty(self) -> bool:
-        return self._stream.isatty()
-
-
-def main() -> None:
-    all_stages = PART_A_STAGES + PART_B_STAGES
-    choices = [*all_stages, "part_a", "part_b", "all"]
-
-    parser = argparse.ArgumentParser(description="PhishLite Part A & Part B automated pipeline")
-    parser.add_argument(
-        "stage",
-        nargs="?",
-        default="all",
-        choices=choices,
-        help="which stage or group to run (default: all)",
-    )
-    parser.add_argument(
-        "--data",
-        default=None,
-        help=f"path to dataset_full.csv (default: {load.FULL_FILE})",
-    )
-    parser.add_argument(
-        "--models",
-        nargs="*",
-        default=[],
-        help="optional model slugs for the tuning stage (e.g. --models svm mlp)",
-    )
-    args = parser.parse_args()
-
-    if args.data:
-        load.FULL_FILE = args.data
-
-    stages = {
-        "eda": run_eda,
-        "baseline": run_baseline,
-        "sentinel": run_sentinel,
-        "scaling": run_scaling,
-        "collinearity": run_collinearity,
-        "reduction": run_reduction,
-        "tuning": lambda: b_tuning.main(args.models),
-        "ensemble": run_ensemble,
-        "eval": run_eval,
-    }
-
-    if args.stage == "all":
-        todo = all_stages
-    elif args.stage == "part_a":
-        todo = PART_A_STAGES
-    elif args.stage == "part_b":
-        todo = PART_B_STAGES
+    if use_streamlit:
+        cmd = [sys.executable, "-m", "streamlit", "run", str(script)]
     else:
-        todo = [args.stage]
+        cmd = [sys.executable, str(script), *(extra_args or [])]
 
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    print(f"\n{'=' * 72}\nSTAGE: {label}\nCMD:   {' '.join(cmd)}\n{'=' * 72}")
+    t0 = time.time()
+    try:
+        subprocess.run(cmd, cwd=ROOT, check=True)
+        print(f"[ok] {label} finished in {time.time() - t0:.1f}s")
+        return True
+    except subprocess.CalledProcessError as exc:
+        print(f"[fail] {label} exited with code {exc.returncode} after {time.time() - t0:.1f}s")
+        return False
+    except KeyboardInterrupt:
+        print(f"\n[interrupted] {label} stopped by user.")
+        return False
 
-    with LOG_FILE.open("a", encoding="utf-8") as log_f:
-        sys.stdout = _Tee(orig_stdout, log_f)
-        sys.stderr = _Tee(orig_stderr, log_f)
+
+def run_sequence(stages: list[tuple[str, str, list[str]]]) -> None:
+    """Run one or more stages in order, halting early if a stage fails."""
+    t_start = time.time()
+    summary: list[tuple[str, str]] = []
+
+    for label, key, extra in stages:
+        ok = run_stage(label, SCRIPTS[key], extra_args=extra)
+        summary.append((label, "OK" if ok else "FAILED"))
+        if not ok:
+            print(f"\nStopped because stage '{label}' did not complete.")
+            break
+
+    print(f"\n{'=' * 72}\nRUN SUMMARY (total: {time.time() - t_start:.1f}s)\n{'=' * 72}")
+    for label, status in summary:
+        print(f"  {status:6s} | {label}")
+
+
+def print_menu(quick_mode: bool) -> None:
+    mode_tag = "ON (single-seed / quick Optuna)" if quick_mode else "OFF (full budget)"
+    print(f"\n{'=' * 64}")
+    print("  PHISHLITE — INTERACTIVE PIPELINE CLI")
+    print(f"  Seed: {CFG['reproducibility']['master_seed']} | Dataset: {CFG['paths']['dataset']}")
+    print(f"  Quick Mode: {mode_tag}")
+    print(f"{'=' * 64}")
+    print("  [1] EDA                        (eda.py)")
+    print("  [2] Part A — Baseline Models   (a_baseline.py)")
+    print("  --- Part B ---")
+    print("  [3] Preprocessing & Selection  (b_experiments.py)")
+    print("  [4] Hyperparameter Tuning      (b_tuning.py)")
+    print("  [5] Bias-Variance Curves       (b_tuning.py --curves)")
+    print("  [6] Ensembling & Export        (b_ensemble.py)")
+    print("  [7] Final Test Eval & SHAP     (b_evaluation.py)")
+    print("  --- Workflows & App ---")
+    print("  [8] Run Full Part B            (Steps 3 -> 7)")
+    print("  [9] Run Entire Pipeline        (EDA -> Part A -> Part B)")
+    print("  [a] Launch Streamlit App       (app.py)")
+    print("  [q] Toggle Quick Mode")
+    print("  [0] Exit")
+    print(f"{'=' * 64}")
+
+def interactive_cli() -> None:
+    quick_mode = False
+
+    while True:
+        print_menu(quick_mode)
         try:
-            print(f"\n{'#' * 70}")
-            print(f"RUN START : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-            print(f"STAGE(S)  : {', '.join(todo)}")
-            print(f"SEED      : {load.make_seeds(n=3, master=load.RANDOM_SEED)}")
-            print(f"DATASET   : {Path(load.FULL_FILE).resolve()}")
-            print(f"{'#' * 70}")
+            choice = input("Select an option: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting PhishLite CLI.")
+            break
 
-            total_start = time.time()
-            for stage in todo:
-                print(f"\n{'=' * 70}\nSTAGE: {stage}\n{'=' * 70}")
-                stage_start = time.time()
-                try:
-                    stages[stage]()
-                    print(f"\n[{stage} DONE] elapsed: {time.time() - stage_start:.1f}s")
-                except FileNotFoundError as exc:
-                    print(f"[FILE ERROR] {exc}")
-                    if stage == "eda" or args.stage not in {"all", "part_a", "part_b"}:
-                        break
-                except SystemExit as exc:
-                    print(f"[{stage} STOPPED] {exc}")
-                    break
-                except Exception as exc:
-                    print(f"[{stage} FAILED] {type(exc).__name__}: {exc}")
-                    traceback.print_exc()
+        if choice == "0":
+            print("Goodbye.")
+            break
 
-            print(f"\nPipeline finished in {time.time() - total_start:.1f}s. Log saved -> {LOG_FILE.resolve()}")
-        finally:
-            sys.stdout = orig_stdout
-            sys.stderr = orig_stderr
+        if choice == "q":
+            quick_mode = not quick_mode
+            continue
+
+        if choice == "1":
+            run_sequence([("EDA", "eda", [])])
+
+        elif choice == "2":
+            args = ["--single-seed"] if quick_mode else []
+            run_sequence([("Part A — Baseline Models", "baseline", args)])
+
+        elif choice == "3":
+            step = input("  Step [sentinel/scaling/collinearity/reduction/all] (Enter = reduction): ").strip().lower()
+            valid = {"", "sentinel", "scaling", "collinearity", "reduction", "all"}
+            if step not in valid:
+                print(f"  Invalid step '{step}'.")
+                continue
+            args = [step] if step else ["reduction"]
+            run_sequence([(f"Part B — Experiments ({args[0]})", "experiments", args)])
+
+        elif choice == "4":
+            models = input("  Models [e.g. lgb rf svm] (Enter = all): ").strip().split()
+            args = (["--quick"] if quick_mode else []) + models
+            run_sequence([("Part B — Hyperparameter Tuning", "tuning", args)])
+
+        elif choice == "5":
+            args = ["--curves"] + (["--quick"] if quick_mode else [])
+            run_sequence([("Part B — Bias-Variance Curves", "tuning", args)])
+
+        elif choice == "6":
+            run_sequence([("Part B — Ensemble & Artifact Export", "ensemble", [])])
+
+        elif choice == "7":
+            run_sequence([("Part B — Final Test Evaluation & SHAP", "evaluation", [])])
+
+        elif choice == "8":
+            features_path = ROOT / CFG["paths"]["features_final"]
+            skip_exp = False
+            if features_path.exists():
+                ans = input(f"  {CFG['paths']['features_final']} already exists. Skip experiments? [Y/n]: ").strip().lower()
+                skip_exp = ans in {"", "y", "yes"}
+
+            tune_args = ["--quick"] if quick_mode else []
+            stages: list[tuple[str, str, list[str]]] = []
+            if not skip_exp:
+                stages.append(("Part B — Feature Selection", "experiments", ["reduction"]))
+            stages.extend([
+                ("Part B — Hyperparameter Tuning", "tuning", tune_args),
+                ("Part B — Bias-Variance Curves", "tuning", ["--curves"] + tune_args),
+                ("Part B — Ensemble & Artifact Export", "ensemble", []),
+                ("Part B — Final Test Evaluation & SHAP", "evaluation", []),
+            ])
+            run_sequence(stages)
+
+        elif choice == "9":
+            base_args = ["--single-seed"] if quick_mode else []
+            tune_args = ["--quick"] if quick_mode else []
+            run_sequence([
+                ("EDA", "eda", []),
+                ("Part A — Baseline Models", "baseline", base_args),
+                ("Part B — Feature Selection", "experiments", ["reduction"]),
+                ("Part B — Hyperparameter Tuning", "tuning", tune_args),
+                ("Part B — Bias-Variance Curves", "tuning", ["--curves"] + tune_args),
+                ("Part B — Ensemble & Artifact Export", "ensemble", []),
+                ("Part B — Final Test Evaluation & SHAP", "evaluation", []),
+            ])
+
+        elif choice == "a":
+            run_stage("Streamlit GUI", SCRIPTS["app"], use_streamlit=True)
+
+        else:
+            print(f"  Unknown option '{choice}'. Please pick from the menu.")
 
 
 if __name__ == "__main__":
-    main()
+    interactive_cli()l

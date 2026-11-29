@@ -1,6 +1,7 @@
 """
-b_ensemble.py - Part B Step 10: diversity analysis, 11-combination ensembling
-(hard voting, soft voting, weighted blending, stacking), and saving fitted artifacts.
+b_ensemble.py - Part B Step 10: diversity analysis, Top-5 ensembling
+(hard voting, soft voting, weighted blending, logit-space stacking),
+and saving fitted artifacts + metadata.json.
 
 Run after b_tuning.py:
     python b_ensemble.py
@@ -20,8 +21,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import cohen_kappa_score, log_loss
+from sklearn.linear_model import LogisticRegressionCV
+from sklearn.metrics import average_precision_score, cohen_kappa_score, f1_score, log_loss
 from sklearn.model_selection import cross_val_predict
 
 matplotlib.use("Agg")
@@ -36,25 +37,31 @@ from b_tuning import (  # noqa: E402
     params_from_text,
     pipeline_for,
 )
-from load import RANDOM_SEED  # noqa: E402
+from load import CFG, RANDOM_SEED  # noqa: E402
 
-
-OUT_DIR = Path("reports/final")
-ARTIFACT_DIR = Path("artifacts")
+OUT_DIR = Path(CFG["paths"]["final_dir"])
+ARTIFACT_DIR = Path(CFG["paths"]["artifacts_dir"])
+TOP_K_POOL = 5  # Top-K tuned models by PR-AUC (keeps both LightGBM & Random Forest)
 
 FAMILIES = {
-    "Linear / probabilistic": ["Logistic Regression", "Naive Bayes"],
+    "Linear / probabilistic": ["Logistic Regression", "LDA"],
     "Distance / geometric": ["k-NN", "SVM"],
     "Tree-based": ["Random Forest", "LightGBM"],
     "Neural network": ["MLP", "TabNet"],
 }
 
 
+def _to_logit(P: np.ndarray) -> np.ndarray:
+    """Convert probabilities in [0, 1] to log-odds for sharper tail separation in stacking."""
+    clipped = np.clip(np.asarray(P, dtype=float), 1e-6, 1.0 - 1e-6)
+    return np.log(clipped / (1.0 - clipped))
+
+
 # --------------------------------------------------------------------------- #
-# Reusable wrapper saved to artifacts/full_ensemble.joblib
+# Reusable wrapper saved to artifacts/models.joblib
 # --------------------------------------------------------------------------- #
 class EnsembleModel:
-    """Unified wrapper for hard voting, soft voting, weighted blending, and stacking."""
+    """Unified wrapper for hard voting, soft voting, weighted blending, and logit stacking."""
 
     def __init__(
         self,
@@ -91,7 +98,7 @@ class EnsembleModel:
         elif self.method == "weighted":
             p = P @ self.weights
         elif self.method == "stacking":
-            p = self.meta_model.predict_proba(P)[:, 1]
+            p = self.meta_model.predict_proba(_to_logit(P))[:, 1]
         else:
             raise ValueError(f"Unknown ensemble method: {self.method}")
         p = np.clip(p, 0.0, 1.0)
@@ -105,27 +112,26 @@ class EnsembleModel:
 # Helpers
 # --------------------------------------------------------------------------- #
 def prob_pipeline(name: str, params: dict | None = None):
-    """Build a tuned pipeline guaranteed to support predict_proba (calibrates SVM)."""
+    """Build a tuned pipeline guaranteed to support predict_proba."""
     pipe = pipeline_for(name, params)
     if not hasattr(pipe, "predict_proba"):
         return CalibratedClassifierCV(pipe, method="sigmoid", cv=3)
     return pipe
 
 
-def load_shortlist() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read tuning_results.csv and pick the best tuned model per family by CV F1."""
+def load_candidate_pool(top_k: int = TOP_K_POOL) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read tuning_results.csv, sort by Tuned_PR_AUC, and pick the Top-K candidate pool."""
     if not RESULTS_FILE.exists():
         sys.exit(f"{RESULTS_FILE} not found. Run b_tuning.py first.")
     df = pd.read_csv(RESULTS_FILE)
     family_of = {m: f for f, members in FAMILIES.items() for m in members}
     df["Family"] = df["Model"].map(family_of)
-    df = df.sort_values("Tuned_F1", ascending=False).reset_index(drop=True)
+    df = df.sort_values("Tuned_PR_AUC", ascending=False).reset_index(drop=True)
 
-    shortlist = df.groupby("Family", as_index=False).first()
-    shortlist = shortlist.sort_values("Tuned_F1", ascending=False).reset_index(drop=True)
-    if len(shortlist) < 2:
-        sys.exit("Need at least 2 tuned model families in tuning_results.csv to build ensembles.")
-    return df, shortlist
+    pool = df.head(min(top_k, len(df))).copy()
+    if len(pool) < 2:
+        sys.exit("Need at least 2 tuned models in tuning_results.csv to build ensembles.")
+    return df, pool
 
 
 def fit_blend_weights(P: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -146,10 +152,32 @@ def fit_blend_weights(P: np.ndarray, y: np.ndarray) -> np.ndarray:
     return res.x if res.success else np.full(k, 1.0 / k)
 
 
+def make_meta_learner() -> LogisticRegressionCV:
+    """Regularized L2 Logistic Regression meta-learner operating in log-odds space."""
+    return LogisticRegressionCV(
+        Cs=10,
+        cv=3,
+        scoring="neg_log_loss",
+        max_iter=1000,
+        random_state=RANDOM_SEED,
+    )
+
+
 def tune_threshold(y_true, proba: np.ndarray) -> float:
     """Pick the probability threshold in THRESHOLDS that maximizes F1 on OOF predictions."""
     scores = {float(t): all_metrics(y_true, proba, float(t))["F1"] for t in THRESHOLDS}
     return max(scores, key=scores.get)
+
+
+def _eval_oof(y_arr: np.ndarray, score: np.ndarray, splits: list, threshold: float = 0.5) -> dict:
+    """Compute pooled OOF metrics + LogLoss + fold-level PR-AUC & F1 standard deviations."""
+    m = all_metrics(y_arr, score, threshold=threshold)
+    m["LogLoss"] = float(log_loss(y_arr, np.clip(score, 1e-7, 1.0 - 1e-7)))
+    fold_pr = [average_precision_score(y_arr[te], score[te]) for _, te in splits]
+    fold_f1 = [f1_score(y_arr[te], (score[te] >= threshold).astype(int), zero_division=0) for _, te in splits]
+    m["PR_AUC_std"] = float(np.std(fold_pr, ddof=1))
+    m["F1_std"] = float(np.std(fold_f1, ddof=1))
+    return m
 
 
 # --------------------------------------------------------------------------- #
@@ -172,7 +200,7 @@ def diversity_analysis(oof_df: pd.DataFrame, y_true: pd.Series, out_dir: Path) -
     print("\nDIVERSITY CHECK: Cohen's Kappa agreement (lower = higher diversity)")
     print(kappa.round(4).to_string())
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.6))
     for ax, mat, title, vmin in [
         (ax1, err_corr, "Error correlation (lower = more diverse)", 0.0),
         (ax2, kappa, "Cohen's Kappa (lower = more diverse)", 0.5),
@@ -192,7 +220,7 @@ def diversity_analysis(oof_df: pd.DataFrame, y_true: pd.Series, out_dir: Path) -
 
 
 # --------------------------------------------------------------------------- #
-# Evaluate all combinations x 4 strategies using leak-free OOF predictions
+# Evaluate all combinations x 4 strategies + single-model benchmark
 # --------------------------------------------------------------------------- #
 def evaluate_combinations(oof_df: pd.DataFrame, y_train: pd.Series) -> tuple[pd.DataFrame, dict]:
     names = list(oof_df.columns)
@@ -201,6 +229,12 @@ def evaluate_combinations(oof_df: pd.DataFrame, y_train: pd.Series) -> tuple[pd.
 
     rows = []
     oof_store: dict[tuple[str, tuple[str, ...]], np.ndarray] = {}
+
+    # Single-model OOF benchmarks on the exact same splits
+    for name in names:
+        s = oof_df[name].to_numpy()
+        rows.append({"Method": "single", "Size": 1, "Models": name, **_eval_oof(y_arr, s, splits)})
+        oof_store[("single", (name,))] = s
 
     combos = [c for r in range(2, len(names) + 1) for c in itertools.combinations(names, r)]
     print(f"\nEvaluating {len(combos)} combinations x 4 methods ({len(combos) * 4} ensembles) on OOF predictions...")
@@ -211,33 +245,33 @@ def evaluate_combinations(oof_df: pd.DataFrame, y_train: pd.Series) -> tuple[pd.
 
         # 1. Hard voting (majority class; tie >= 0.5 goes to phishing)
         hard_score = (P >= 0.5).mean(axis=1)
-        m_hard = all_metrics(y_arr, hard_score, threshold=0.5)
-        rows.append({"Method": "hard", "Size": len(combo), "Models": label, **m_hard})
+        rows.append({"Method": "hard", "Size": len(combo), "Models": label, **_eval_oof(y_arr, hard_score, splits)})
         oof_store[("hard", combo)] = hard_score
 
         # 2. Soft voting (equal probability average)
         soft_score = P.mean(axis=1)
-        m_soft = all_metrics(y_arr, soft_score, threshold=0.5)
-        rows.append({"Method": "soft", "Size": len(combo), "Models": label, **m_soft})
+        rows.append({"Method": "soft", "Size": len(combo), "Models": label, **_eval_oof(y_arr, soft_score, splits)})
         oof_store[("soft", combo)] = soft_score
 
-        # 3. Weighted blending (weights learned inside each CV fold -> zero leakage)
+        # 3. Weighted blending (SLSQP minimizing log-loss inside each CV fold -> zero leakage)
         blend_oof = np.zeros(len(y_arr), dtype=float)
         for tr, te in splits:
             w = fit_blend_weights(P[tr], y_arr[tr])
             blend_oof[te] = P[te] @ w
-        m_blend = all_metrics(y_arr, blend_oof, threshold=0.5)
-        rows.append({"Method": "weighted", "Size": len(combo), "Models": label, **m_blend})
+        rows.append({"Method": "weighted", "Size": len(combo), "Models": label, **_eval_oof(y_arr, blend_oof, splits)})
         oof_store[("weighted", combo)] = blend_oof
 
-        # 4. Stacking (L2 Logistic Regression meta-learner via OOF CV -> zero leakage)
-        meta = LogisticRegression(random_state=RANDOM_SEED)
-        stack_oof = cross_val_predict(meta, P, y_arr, cv=make_cv(), method="predict_proba")[:, 1]
-        m_stack = all_metrics(y_arr, stack_oof, threshold=0.5)
-        rows.append({"Method": "stacking", "Size": len(combo), "Models": label, **m_stack})
+        # 4. Logit-space Stacking (regularized LogisticRegressionCV via OOF CV -> zero leakage)
+        Z = _to_logit(P)
+        stack_oof = cross_val_predict(make_meta_learner(), Z, y_arr, cv=make_cv(), method="predict_proba")[:, 1]
+        rows.append({"Method": "stacking", "Size": len(combo), "Models": label, **_eval_oof(y_arr, stack_oof, splits)})
         oof_store[("stacking", combo)] = stack_oof
 
-    results = pd.DataFrame(rows).sort_values("F1", ascending=False).reset_index(drop=True)
+    results = (
+        pd.DataFrame(rows)
+        .sort_values(["PR_AUC", "LogLoss"], ascending=[False, True])
+        .reset_index(drop=True)
+    )
     return results, oof_store
 
 
@@ -250,15 +284,15 @@ def run_ensemble() -> None:
 
     X_train, y_train, X_val, y_val = get_data()
     feature_names = list(X_train.columns)
-    all_tuned, shortlist = load_shortlist()
+    all_tuned, pool = load_candidate_pool(TOP_K_POOL)
 
-    print("SHORTLISTED FAMILY WINNERS (from tuning_results.csv):")
-    print(shortlist[["Family", "Model", "Tuned_F1", "Tuned_FPR", "Threshold"]].round(4).to_string(index=False))
+    print(f"TOP-{len(pool)} CANDIDATE POOL (from {RESULTS_FILE}, ranked by Tuned_PR_AUC):")
+    print(pool[["Family", "Model", "Tuned_PR_AUC", "Tuned_F1", "Tuned_LogLoss", "Threshold"]].round(4).to_string(index=False))
 
-    # 1. Generate 5-fold OOF probabilities for the shortlisted models
+    # 1. Generate 5-fold OOF probabilities for the candidate pool
     oof_dict = {}
     params_by_name = {}
-    for _, row in shortlist.iterrows():
+    for _, row in pool.iterrows():
         name = row["Model"]
         params = params_from_text(row["Best_params"])
         params_by_name[name] = params
@@ -269,20 +303,32 @@ def run_ensemble() -> None:
     oof_df = pd.DataFrame(oof_dict, index=X_train.index)
     diversity_analysis(oof_df, y_train, OUT_DIR)
 
-    # 2. Evaluate all 11 combinations x 4 strategies
+    # 2. Evaluate all combinations x 4 strategies + single-model benchmarks
     results, oof_store = evaluate_combinations(oof_df, y_train)
     results.to_csv(OUT_DIR / "ensemble_results.csv", index=False)
 
-    print(f"\nTOP 10 ENSEMBLES (saved full table -> {OUT_DIR / 'ensemble_results.csv'})")
-    print(results.head(10).round(4).to_string(index=False))
+    display_cols = ["Method", "Size", "Models", "PR_AUC", "PR_AUC_std", "LogLoss", "F1", "FPR", "MCC"]
+    print(f"\nTOP 12 CANDIDATES (saved full table -> {OUT_DIR / 'ensemble_results.csv'})")
+    print(results[display_cols].head(12).round(4).to_string(index=False))
 
-    # 3. Pick winning ensemble & tune decision threshold on OOF predictions
-    winner = results.iloc[0]
+    # 3. Pick winning ensemble (excluding single-model benchmark rows) & compare vs best single
+    ens_only = results[results["Method"] != "single"].reset_index(drop=True)
+    single_best = results[results["Method"] == "single"].iloc[0]
+    winner = ens_only.iloc[0]
+
     win_method = winner["Method"]
     win_combo = tuple(winner["Models"].split(" + "))
     win_oof = oof_store[(win_method, win_combo)]
     win_threshold = 0.5 if win_method == "hard" else tune_threshold(y_train, win_oof)
-    print(f"\nWINNING ENSEMBLE: {win_method.upper()} ({' + '.join(win_combo)}) | threshold={win_threshold}")
+
+    print(
+        f"\nWINNING ENSEMBLE: {win_method.upper()} ({' + '.join(win_combo)}) | threshold={win_threshold}\n"
+        f"  vs. Best Single ({single_best['Models']}): "
+        f"PR-AUC {winner['PR_AUC'] - single_best['PR_AUC']:+.4f} | "
+        f"LogLoss {winner['LogLoss'] - single_best['LogLoss']:+.4f} | "
+        f"F1 {winner['F1'] - single_best['F1']:+.4f} | "
+        f"PR-AUC std {winner['PR_AUC_std'] - single_best['PR_AUC_std']:+.4f}"
+    )
 
     # 4. Fit winning ensemble base models on full X_train
     print("Fitting final base models on full X_train ...")
@@ -291,12 +337,18 @@ def run_ensemble() -> None:
     P_win_oof = oof_df[list(win_combo)].to_numpy()
     weights = fit_blend_weights(P_win_oof, np.asarray(y_train)) if win_method == "weighted" else None
     meta_model = (
-        LogisticRegression(random_state=RANDOM_SEED).fit(P_win_oof, y_train)
+        make_meta_learner().fit(_to_logit(P_win_oof), y_train)
         if win_method == "stacking"
         else None
     )
     if weights is not None:
         print("  learned blend weights:", {n: round(float(w), 4) for n, w in zip(win_combo, weights)})
+    if meta_model is not None:
+        print(
+            "  learned logit-stacking coefs:",
+            {n: round(float(c), 4) for n, c in zip(win_combo, meta_model.coef_[0])},
+            f"| C={float(meta_model.C_[0]):.4g}",
+        )
 
     ensemble = EnsembleModel(
         method=win_method,
@@ -311,9 +363,10 @@ def run_ensemble() -> None:
     # 5. One validation check on X_val
     val_proba = ensemble.predict_proba(X_val)[:, 1]
     val_metrics = all_metrics(y_val, val_proba, threshold=win_threshold)
+    val_metrics["LogLoss"] = float(log_loss(y_val, np.clip(val_proba, 1e-7, 1.0 - 1e-7)))
     print("Validation check (winning ensemble):", {k: round(v, 4) for k, v in val_metrics.items()})
 
-    # 6. Also fit & save Baseline (default) and Best Tuned Single model for Step 11 test comparison
+    # 6. Fit & save Baseline (default) and Best Tuned Single model for b_evaluation.py
     best_row = all_tuned.iloc[0]
     best_single_name = best_row["Model"]
     best_single_params = params_from_text(best_row["Best_params"])
@@ -324,16 +377,23 @@ def run_ensemble() -> None:
     tuned_model = prob_pipeline(best_single_name, params=best_single_params).fit(X_train, y_train)
 
     metadata = {
-        "features_file": FEATURES_FILE,
+        "features_file": str(FEATURES_FILE),
         "feature_names": feature_names,
         "best_single_model": best_single_name,
         "best_single_params": best_single_params,
         "best_single_threshold": best_single_thresh,
-        "shortlist": shortlist[["Family", "Model", "Tuned_F1"]].to_dict(orient="records"),
+        "candidate_pool": pool[["Family", "Model", "Tuned_PR_AUC", "Tuned_F1"]].to_dict(orient="records"),
         "ensemble_method": win_method,
         "ensemble_models": list(win_combo),
         "ensemble_threshold": win_threshold,
         "ensemble_weights": None if weights is None else [round(float(w), 4) for w in weights],
+        "ensemble_oof_metrics": {
+            "PR_AUC": round(float(winner["PR_AUC"]), 4),
+            "LogLoss": round(float(winner["LogLoss"]), 4),
+            "F1": round(float(winner["F1"]), 4),
+            "FPR": round(float(winner["FPR"]), 4),
+            "MCC": round(float(winner["MCC"]), 4),
+        },
         "ensemble_val_metrics": {k: round(float(v), 4) for k, v in val_metrics.items()},
     }
     bundle = {
@@ -343,7 +403,10 @@ def run_ensemble() -> None:
         "meta": metadata,
     }
     joblib.dump(bundle, ARTIFACT_DIR / "models.joblib")
-    print(f"\nSaved all models + metadata -> {(ARTIFACT_DIR / 'models.joblib').resolve()}")
+    (ARTIFACT_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    print(f"\nSaved models -> {(ARTIFACT_DIR / 'models.joblib').resolve()}")
+    print(f"Saved metadata -> {(ARTIFACT_DIR / 'metadata.json').resolve()}")
+
 
 if __name__ == "__main__":
     run_ensemble()

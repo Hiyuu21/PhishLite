@@ -40,7 +40,10 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, QuantileTransformer, RobustScaler, StandardScaler
 
-from load import RANDOM_SEED, load_dataset, train_val_test
+from load import CFG, RANDOM_SEED, load_dataset, train_val_test
+FEATURES_FINAL = Path(CFG["paths"]["features_final"])
+FEATURES_CLUSTER = FEATURES_FINAL.parent / "features_cluster.txt"
+CV_FOLDS = int(CFG["cv"]["confirm_folds"])
 
 # --------------------------------------------------------------------------- #
 # SETTINGS
@@ -103,7 +106,7 @@ def build(model, sentinel=None, scaler=None):
 
 def make_cv():
     """The one cross-validation step used everywhere: 5 folds, same seed (42). """
-    return StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_SEED)
+    return StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_SEED)
 
 def cv_scores(pipeline, X, y):
     """5-fold stratified CV. Returns {metric: array of 5 fold scores}."""
@@ -278,8 +281,8 @@ def run_collinearity():
     X = X.drop(columns=constant)
 
     keep = one_per_cluster(Xd)
-    Path("reports").mkdir(exist_ok=True)
-    Path("reports/features_cluster.txt").write_text("\n".join(keep))   # fallback list for tuning
+    FEATURES_CLUSTER.parent.mkdir(parents=True, exist_ok=True)
+    FEATURES_CLUSTER.write_text("\n".join(keep))
 
     # How bad is it? Before vs after dropping the duplicates
     before, vif_before = diagnose(Xd)
@@ -335,7 +338,7 @@ def one_se_choice(table):
     """table: rows = k, columns = 'mean' and 'std' of F1 over folds.
     One-standard-error rule: the SMALLEST k whose mean F1 is within 1 standard error of the best."""
     best = table["mean"].idxmax()
-    se = table.loc[best, "std"] / np.sqrt(5)                # 5 folds
+    se = table.loc[best, "std"] / np.sqrt(CV_FOLDS)   # 5 folds
     ok = table[table["mean"] >= table.loc[best, "mean"] - se]
     return int(ok.index.min())
 
@@ -401,15 +404,24 @@ def run_reduction():
           ", ".join(f"{f} ({v}/{len(METHODS)} votes)" for f, v in borderline["votes"].items()) or "none")
     print("Left out:", ", ".join(vote_table.index.difference(final.index)) or "none")
 
-    Path("reports").mkdir(exist_ok=True)
-    Path("reports/features_final.txt").write_text("\n".join(final.index))
-    print(f"\nSaved the {len(final)} elected features -> reports/features_final.txt")
+    FEATURES_FINAL.parent.mkdir(parents=True, exist_ok=True)
+    FEATURES_FINAL.write_text("\n".join(final.index))
+    print(f"\nSaved the {len(final)} elected features -> {FEATURES_FINAL}")
 
 
 # --------------------------------------------------------------------------- #
 if __name__ == "__main__":
-    steps = {"sentinel": run_sentinel, "scaling": run_scaling,
-             "collinearity": run_collinearity, "reduction": run_reduction}
-    if len(sys.argv) != 2 or sys.argv[1] not in steps:
-        sys.exit("usage: python b_experiments.py [sentinel|scaling|collinearity|reduction]")
-    steps[sys.argv[1]]()
+    steps = {
+        "sentinel": run_sentinel,
+        "scaling": run_scaling,
+        "collinearity": run_collinearity,
+        "reduction": run_reduction,
+    }
+    arg = sys.argv[1] if len(sys.argv) == 2 else ("reduction" if len(sys.argv) == 1 else None)
+    if arg == "all":
+        for fn in steps.values():
+            fn()
+    elif arg in steps:
+        steps[arg]()
+    else:
+        sys.exit("usage: python b_experiments.py [sentinel|scaling|collinearity|reduction|all]")
