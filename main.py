@@ -189,4 +189,4 @@ def interactive_cli() -> None:
 
 
 if __name__ == "__main__":
-    interactive_cli()l
+    interactive_cli()
