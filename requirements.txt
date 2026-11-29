@@ -1,0 +1,14 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit
+joblib
+numpy
+pandas
+scipy
+scikit-learn
+lightgbm
+torch
+pytorch-tabnet
+optuna
+shap
+matplotlib
+PyYAML
